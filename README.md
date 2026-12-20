@@ -25,7 +25,7 @@ rustc -O lan_drop.rs -o lan-drop
 
 Defaults:
 - `port`: `8000`
-- `upload_dir`: current directory
+- `upload_dir`: `./uploads` (created automatically)
 
 Open the printed URL (or scan the QR code) from a device on the same Wi-Fi network.
 

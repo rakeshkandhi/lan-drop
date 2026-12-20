@@ -2,6 +2,9 @@
 /lan-drop
 /upload_server
 
+# Uploaded files
+/uploads/
+
 # OS / editor noise
 .DS_Store
 *.swp

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PORT: u16 = 8000;
+const DEFAULT_UPLOAD_DIR: &str = "uploads";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
 
@@ -50,7 +51,9 @@ struct ParsedRequest {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut port = DEFAULT_PORT;
-    let mut dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut dir = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(DEFAULT_UPLOAD_DIR);
 
     if args.len() > 1 {
         if args[1] == "-h" || args[1] == "--help" {
@@ -123,7 +126,7 @@ fn main() {
 
 fn print_usage(bin: &str) {
     println!("Usage: {} [port] [upload_dir]", bin);
-    println!("Defaults: port={}, upload_dir=<current directory>", DEFAULT_PORT);
+    println!("Defaults: port={}, upload_dir=./{}", DEFAULT_PORT, DEFAULT_UPLOAD_DIR);
 }
 
 fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo], tailscale_funnel_url: Option<&str>) {
