@@ -1,0 +1,8 @@
+# Compiled binary
+/lan-drop
+/upload_server
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo

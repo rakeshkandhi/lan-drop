@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LAN Drop</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>LAN Drop</h1>
+      <p class="subtitle" id="folderInfo">Connected to local server</p>
+    </div>
+    <div class="url-pill">
+      <code id="serverUrl">loading...</code>
+      <button class="btn-sm btn-pill btn-ghost" id="showQrBtn" type="button">QR</button>
+      <button class="btn-sm btn-pill btn-primary" id="copyUrlBtn" type="button">Copy</button>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="dropzone" id="dropzone">
+      <div class="dropzone-icon">📤</div>
+      <h2>Select or drop files to upload</h2>
+      <p>Preview everything before sending straight to your Mac over local Wi-Fi.</p>
+      <div class="picker-row">
+        <button class="btn-primary" type="button" id="pickImagesBtn">Choose Photos</button>
+        <button class="btn-ghost" type="button" id="pickAnyBtn">Any File</button>
+      </div>
+      <input id="imageInput" type="file" multiple accept="image/*">
+      <input id="anyInput" type="file" multiple>
+    </div>
+  </section>
+
+  <section class="card hidden" id="queueSection">
+    <div class="section-head">
+      <h3>Ready to upload <span class="badge" id="queueSummary">0 files</span></h3>
+      <div class="actions-row">
+        <button class="btn-ghost btn-sm" type="button" id="clearQueueBtn">Clear</button>
+        <button class="btn-primary btn-sm" type="button" id="uploadBtn">Upload All</button>
+      </div>
+    </div>
+    <div class="overall-progress" id="overallProgress"><div id="overallBar"></div></div>
+    <div class="grid" id="queueGrid"></div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h3>Uploaded on Mac <span class="badge" id="uploadedSummary">0 files</span></h3>
+      <div class="actions-row">
+        <div class="filter-bar" role="tablist" aria-label="Filter uploads">
+          <button type="button" data-filter="all" class="active">All</button>
+          <button type="button" data-filter="images">Images</button>
+          <button type="button" data-filter="other">Other</button>
+        </div>
+        <button class="btn-ghost btn-sm" type="button" id="viewToggleBtn">List</button>
+        <button class="btn-ghost btn-sm" type="button" id="refreshBtn">Refresh</button>
+      </div>
+    </div>
+    <div id="uploadedContainer"></div>
+  </section>
+</div>
+
+<div class="modal hidden" id="previewModal" role="dialog" aria-modal="true">
+  <div class="modal-top">
+    <div class="modal-title">
+      <strong id="modalName"></strong>
+      <span id="modalMeta"></span>
+    </div>
+    <button class="btn-ghost btn-sm" type="button" id="modalCloseBtn">Close</button>
+  </div>
+  <div class="modal-stage" id="modalStage">
+    <button class="modal-nav modal-prev" type="button" id="modalPrevBtn" aria-label="Previous">&#8249;</button>
+    <div id="modalContent" style="display:contents"></div>
+    <button class="modal-nav modal-next" type="button" id="modalNextBtn" aria-label="Next">&#8250;</button>
+  </div>
+  <div class="modal-bottom">
+    <a class="btn btn-primary btn-sm" id="modalDownloadBtn" href="#" download>Download</a>
+    <button class="btn-danger btn-sm" type="button" id="modalDeleteBtn">Delete from Mac</button>
+  </div>
+</div>
+
+<div class="modal hidden" id="qrModal" role="dialog" aria-modal="true" style="align-items:center;justify-content:center">
+  <div class="qr-card">
+    <h3>Scan to Open on Phone</h3>
+    <p>Make sure both devices are on the same Wi-Fi.</p>
+    <div class="qr-ifaces hidden" id="qrIfaces"></div>
+    <div class="qr-frame"><img id="qrImg" src="" alt="Server URL QR Code"></div>
+    <code class="qr-url" id="qrUrlText"></code>
+    <div class="picker-row">
+      <button class="btn-primary btn-sm" type="button" id="qrCopyBtn">Copy URL</button>
+      <button class="btn-ghost btn-sm" type="button" id="qrCloseBtn">Close</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>
