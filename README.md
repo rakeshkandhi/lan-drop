@@ -7,6 +7,7 @@ A lightweight, zero-dependency Rust server for transferring files from your phon
 - Zero external Rust crates — compiles directly with `rustc`
 - Drag-and-drop and multi-file upload with live progress bars
 - Built-in QR code (terminal ANSI + SVG via `/api/qr`)
+- Minimal exposure: binds only to `127.0.0.1` and the single primary local LAN IP (never `0.0.0.0`), and exposes only `local_url` plus `tailscale_url` (no MAC addresses, extra interfaces, or full filesystem paths)
 - Automatic Tailscale Funnel detection: prints a public `https://*.ts.net` URL & QR code (and exposes a **Tailscale QR** button and `/api/qr?tailscale=1`) only when Tailscale Funnel is active for the server's port
 - Preview, filter, download, and delete uploaded files
 - Embedded frontend (`static/index.html`, `static/styles.css`, `static/app.js`) compiled into the binary via `include_str!`
@@ -21,6 +22,15 @@ rustc -O lan_drop.rs -o lan-drop
 
 ```sh
 ./lan-drop [port] [upload_dir]
+```
+
+Or with [`just`](https://github.com/casey/just):
+
+```sh
+just start        # local Wi-Fi only (default port 8000, ./uploads)
+just tailscale    # enable Tailscale Funnel, start server, stop Funnel on exit
+just funnel-off   # stop Tailscale Funnel manually
+just funnel-status
 ```
 
 Defaults:
@@ -44,6 +54,7 @@ When Funnel is active for that port, `lan-drop` prints a second terminal QR code
 
 ```
 lan-drop/
+├── justfile           # Convenience recipes for start, tailscale, and funnel-off
 ├── lan_drop.rs        # HTTP server, upload/file APIs, and QR generator
 └── static/
     ├── index.html     # Web UI markup

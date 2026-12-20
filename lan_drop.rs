@@ -14,20 +14,11 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct NetInfo {
-    interface: String,
-    ip: String,
-    mac: Option<String>,
-    active: bool,
-    is_default: bool,
-}
-
-#[derive(Clone)]
 struct ServerConfig {
     port: u16,
     upload_dir: PathBuf,
     self_exe_name: Option<String>,
-    net_infos: Vec<NetInfo>,
+    local_ip: Option<String>,
     tailscale_funnel_url: Option<String>,
 }
 
@@ -82,28 +73,57 @@ fn main() {
         .ok()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
 
-    let net_infos = detect_network_info();
+    let mut local_ip = detect_local_ip();
     let tailscale_funnel_url = detect_tailscale_funnel_url(port);
-    let bind_addr = format!("0.0.0.0:{}", port);
-    let listener = match TcpListener::bind(&bind_addr) {
+    let loopback_addr = format!("127.0.0.1:{}", port);
+    let loopback_listener = match TcpListener::bind(&loopback_addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("Failed to bind to {}: {}", bind_addr, e);
+            eprintln!("Failed to bind to {}: {}", loopback_addr, e);
             eprintln!("Try a different port: {} <port>", args.first().map(String::as_str).unwrap_or("./lan-drop"));
             std::process::exit(1);
         }
     };
 
-    print_banner(port, &upload_dir, &net_infos, tailscale_funnel_url.as_deref());
+    let lan_listener = if let Some(ref ip) = local_ip {
+        let addr = format!("{}:{}", ip, port);
+        match TcpListener::bind(&addr) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("Warning: could not bind to {}: {} (continuing on 127.0.0.1 only)", addr, e);
+                local_ip = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    print_banner(
+        port,
+        &upload_dir,
+        local_ip.as_deref(),
+        tailscale_funnel_url.as_deref(),
+    );
 
     let config = Arc::new(ServerConfig {
         port,
         upload_dir,
         self_exe_name,
-        net_infos,
+        local_ip,
         tailscale_funnel_url,
     });
 
+    if let Some(lan) = lan_listener {
+        let cfg = Arc::clone(&config);
+        thread::spawn(move || accept_loop(loopback_listener, cfg));
+        accept_loop(lan, config);
+    } else {
+        accept_loop(loopback_listener, config);
+    }
+}
+
+fn accept_loop(listener: TcpListener, config: Arc<ServerConfig>) {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -129,52 +149,26 @@ fn print_usage(bin: &str) {
     println!("Defaults: port={}, upload_dir=./{}", DEFAULT_PORT, DEFAULT_UPLOAD_DIR);
 }
 
-fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo], tailscale_funnel_url: Option<&str>) {
+fn local_url_for(local_ip: Option<&str>, port: u16) -> String {
+    match local_ip {
+        Some(ip) => format!("http://{}:{}", ip, port),
+        None => format!("http://127.0.0.1:{}", port),
+    }
+}
+
+fn print_banner(port: u16, upload_dir: &Path, local_ip: Option<&str>, tailscale_funnel_url: Option<&str>) {
+    let local_url = local_url_for(local_ip, port);
     println!("=========================================================");
     println!("  LAN Drop (Rust)");
     println!("  Saving to : {}", upload_dir.display());
     println!("=========================================================");
-
-    if net_infos.is_empty() {
-        println!("  No active non-loopback IPv4 interface detected.");
-        println!("  Localhost : http://127.0.0.1:{}", port);
-    } else {
-        for (idx, info) in net_infos.iter().enumerate() {
-            let tag = if info.is_default {
-                "PRIMARY"
-            } else if info.active {
-                "active"
-            } else {
-                "inactive"
-            };
-            if idx > 0 {
-                println!("---------------------------------------------------------");
-            }
-            println!("  Interface : {} ({})", info.interface, tag);
-            if let Some(mac) = &info.mac {
-                if mac == "02:00:00:00:00:00" {
-                    println!("  MAC Addr  : {} (redacted by macOS)", mac);
-                } else {
-                    println!("  MAC Addr  : {}", mac);
-                }
-            }
-            println!("  IP Addr   : {}", info.ip);
-            println!("  Open URL  : http://{}:{}", info.ip, port);
-        }
-        println!("---------------------------------------------------------");
-        println!("  Localhost : http://127.0.0.1:{}", port);
-    }
+    println!("  Local     : {}", local_url);
     if let Some(ts_url) = tailscale_funnel_url {
-        println!("---------------------------------------------------------");
         println!("  Tailscale : {} (PUBLIC FUNNEL)", ts_url);
     }
     println!("=========================================================");
-    let qr_url = net_infos
-        .first()
-        .map(|n| format!("http://{}:{}", n.ip, port))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
-    if let Some(qr) = QrCode::encode(&qr_url) {
-        println!("Scan on your phone to open {}:\n", qr_url);
+    if let Some(qr) = QrCode::encode(&local_url) {
+        println!("Scan on your phone (local Wi-Fi) to open {}:\n", local_url);
         print!("{}", qr.render_terminal(io::stdout().is_terminal()));
         println!();
     }
@@ -518,85 +512,58 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn detect_network_info() -> Vec<NetInfo> {
+fn detect_local_ip() -> Option<String> {
     let default_ip = detect_default_ip();
-    let mut results = Vec::new();
 
     if let Ok(output) = Command::new("ifconfig").output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
-            results = parse_ifconfig(&text, default_ip.as_deref());
+            if let Some(ip) = pick_primary_lan_ip(&text, default_ip.as_deref()) {
+                return Some(ip);
+            }
         }
     }
 
-    // Fallback if ifconfig returned no IPv4 entries but default UDP route found one.
-    if results.is_empty() {
-        if let Some(ip) = default_ip {
-            results.push(NetInfo {
-                interface: "default".to_string(),
-                ip,
-                mac: None,
-                active: true,
-                is_default: true,
-            });
-        }
-    }
-
-    results.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| b.active.cmp(&a.active))
-            .then_with(|| is_link_local(&a.ip).cmp(&is_link_local(&b.ip)))
-            .then_with(|| is_private_lan(&b.ip).cmp(&is_private_lan(&a.ip)))
-            .then_with(|| a.interface.cmp(&b.interface))
-    });
-
-    results
+    default_ip.filter(|ip| is_private_lan(ip))
 }
 
-fn parse_ifconfig(output: &str, default_ip: Option<&str>) -> Vec<NetInfo> {
-    let mut infos = Vec::new();
+fn is_ignored_interface(iface: &str) -> bool {
+    let lower = iface.to_ascii_lowercase();
+    let prefixes = [
+        "lo", "utun", "tun", "tap", "ppp", "wg", "awdl", "llw",
+        "bridge", "docker", "veth", "vmnet", "vboxnet", "anpi", "ap",
+    ];
+    prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+fn pick_primary_lan_ip(output: &str, default_ip: Option<&str>) -> Option<String> {
+    let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
     let mut current_iface = String::new();
-    let mut current_mac: Option<String> = None;
     let mut current_ips: Vec<String> = Vec::new();
     let mut current_active = false;
     let mut is_loopback = false;
 
     let flush = |iface: &str,
-                 mac: &Option<String>,
                  ips: &[String],
                  active: bool,
                  loopback: bool,
-                 out: &mut Vec<NetInfo>| {
-        if iface.is_empty() || loopback {
+                 out: &mut Vec<(bool, bool, String, String)>| {
+        if iface.is_empty() || loopback || !active || is_ignored_interface(iface) {
             return;
         }
+        let is_en = iface.starts_with("en") || iface.starts_with("eth") || iface.starts_with("wlan");
         for ip in ips {
-            if ip.starts_with("127.") {
-                continue;
+            if is_private_lan(ip) {
+                let is_default = default_ip == Some(ip.as_str());
+                out.push((is_default, is_en, iface.to_string(), ip.clone()));
             }
-            out.push(NetInfo {
-                interface: iface.to_string(),
-                ip: ip.clone(),
-                mac: mac.clone(),
-                active,
-                is_default: default_ip == Some(ip.as_str()),
-            });
         }
     };
 
     for line in output.lines() {
         if !line.starts_with('\t') && !line.starts_with(' ') && line.contains(':') {
-            flush(
-                &current_iface,
-                &current_mac,
-                &current_ips,
-                current_active,
-                is_loopback,
-                &mut infos,
-            );
+            flush(&current_iface, &current_ips, current_active, is_loopback, &mut candidates);
             current_iface = line.split(':').next().unwrap_or("").trim().to_string();
-            current_mac = None;
             current_ips.clear();
             current_active = line.contains("<UP,") || line.contains(",UP,") || line.contains(",UP>");
             is_loopback = line.contains("LOOPBACK") || current_iface.starts_with("lo");
@@ -604,11 +571,7 @@ fn parse_ifconfig(output: &str, default_ip: Option<&str>) -> Vec<NetInfo> {
         }
 
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("ether ") {
-            if let Some(mac) = rest.split_whitespace().next() {
-                current_mac = Some(mac.to_string());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("inet ") {
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
             if let Some(ip) = rest.split_whitespace().next() {
                 if is_ipv4(ip) {
                     current_ips.push(ip.to_string());
@@ -619,25 +582,20 @@ fn parse_ifconfig(output: &str, default_ip: Option<&str>) -> Vec<NetInfo> {
         }
     }
 
-    flush(
-        &current_iface,
-        &current_mac,
-        &current_ips,
-        current_active,
-        is_loopback,
-        &mut infos,
-    );
+    flush(&current_iface, &current_ips, current_active, is_loopback, &mut candidates);
 
-    infos
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    candidates.into_iter().next().map(|(_, _, _, ip)| ip)
 }
 
 fn is_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
-}
-
-fn is_link_local(ip: &str) -> bool {
-    ip.starts_with("169.254.")
 }
 
 fn is_private_lan(ip: &str) -> bool {
@@ -773,39 +731,13 @@ fn get_header<'a>(req: &'a ParsedRequest, name: &str) -> Option<&'a str> {
 }
 
 fn handle_api_info(stream: &mut TcpStream, cfg: &ServerConfig) -> io::Result<()> {
-    let mut nets_json = String::from("[");
-    for (i, n) in cfg.net_infos.iter().enumerate() {
-        if i > 0 {
-            nets_json.push(',');
-        }
-        let mac_json = match &n.mac {
-            Some(m) => format!("\"{}\"", json_escape(m)),
-            None => "null".to_string(),
-        };
-        nets_json.push_str(&format!(
-            r#"{{"interface":"{}","ip":"{}","mac":{},"active":{},"is_default":{},"url":"http://{}:{}"}}"#,
-            json_escape(&n.interface),
-            json_escape(&n.ip),
-            mac_json,
-            n.active,
-            n.is_default,
-            json_escape(&n.ip),
-            cfg.port
-        ));
-    }
-    nets_json.push(']');
-
     let folder_name = cfg
         .upload_dir
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| cfg.upload_dir.display().to_string());
 
-    let primary_url = cfg
-        .net_infos
-        .first()
-        .map(|n| format!("http://{}:{}", n.ip, cfg.port))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port));
+    let local_url = local_url_for(cfg.local_ip.as_deref(), cfg.port);
 
     let tailscale_json = match &cfg.tailscale_funnel_url {
         Some(url) => format!("\"{}\"", json_escape(url)),
@@ -813,13 +745,11 @@ fn handle_api_info(stream: &mut TcpStream, cfg: &ServerConfig) -> io::Result<()>
     };
 
     let body = format!(
-        r#"{{"port":{},"folder":"{}","path":"{}","primary_url":"{}","tailscale_url":{},"interfaces":{}}}"#,
+        r#"{{"port":{},"folder":"{}","local_url":"{}","tailscale_url":{}}}"#,
         cfg.port,
         json_escape(&folder_name),
-        json_escape(&cfg.upload_dir.display().to_string()),
-        json_escape(&primary_url),
-        tailscale_json,
-        nets_json
+        json_escape(&local_url),
+        tailscale_json
     );
     send_json(stream, "200 OK", &body)
 }
@@ -841,14 +771,7 @@ fn handle_qr(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig) ->
             }
         }
     } else {
-        let idx = parse_query_param(&req.query, "i")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        cfg.net_infos
-            .get(idx)
-            .or_else(|| cfg.net_infos.first())
-            .map(|n| format!("http://{}:{}", n.ip, cfg.port))
-            .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port))
+        local_url_for(cfg.local_ip.as_deref(), cfg.port)
     };
 
     match QrCode::encode(&url) {
