@@ -27,6 +27,7 @@ struct ServerConfig {
     upload_dir: PathBuf,
     self_exe_name: Option<String>,
     net_infos: Vec<NetInfo>,
+    tailscale_funnel_url: Option<String>,
 }
 
 struct FileEntry {
@@ -79,6 +80,7 @@ fn main() {
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
 
     let net_infos = detect_network_info();
+    let tailscale_funnel_url = detect_tailscale_funnel_url(port);
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,
@@ -89,13 +91,14 @@ fn main() {
         }
     };
 
-    print_banner(port, &upload_dir, &net_infos);
+    print_banner(port, &upload_dir, &net_infos, tailscale_funnel_url.as_deref());
 
     let config = Arc::new(ServerConfig {
         port,
         upload_dir,
         self_exe_name,
         net_infos,
+        tailscale_funnel_url,
     });
 
     for incoming in listener.incoming() {
@@ -123,7 +126,7 @@ fn print_usage(bin: &str) {
     println!("Defaults: port={}, upload_dir=<current directory>", DEFAULT_PORT);
 }
 
-fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo]) {
+fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo], tailscale_funnel_url: Option<&str>) {
     println!("=========================================================");
     println!("  LAN Drop (Rust)");
     println!("  Saving to : {}", upload_dir.display());
@@ -158,6 +161,10 @@ fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo]) {
         println!("---------------------------------------------------------");
         println!("  Localhost : http://127.0.0.1:{}", port);
     }
+    if let Some(ts_url) = tailscale_funnel_url {
+        println!("---------------------------------------------------------");
+        println!("  Tailscale : {} (PUBLIC FUNNEL)", ts_url);
+    }
     println!("=========================================================");
     let qr_url = net_infos
         .first()
@@ -167,6 +174,13 @@ fn print_banner(port: u16, upload_dir: &Path, net_infos: &[NetInfo]) {
         println!("Scan on your phone to open {}:\n", qr_url);
         print!("{}", qr.render_terminal(io::stdout().is_terminal()));
         println!();
+    }
+    if let Some(ts_url) = tailscale_funnel_url {
+        if let Some(qr) = QrCode::encode(ts_url) {
+            println!("Scan on your phone (Tailscale Funnel - Public) to open {}:\n", ts_url);
+            print!("{}", qr.render_terminal(io::stdout().is_terminal()));
+            println!();
+        }
     }
     println!("Open the URL above (or scan the QR code) on your phone.");
     println!("Press Ctrl+C to stop.\n");
@@ -181,6 +195,323 @@ fn detect_default_ip() -> Option<String> {
         None
     } else {
         Some(ip)
+    }
+}
+
+fn detect_tailscale_funnel_url(port: u16) -> Option<String> {
+    let candidates = [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ];
+    for bin in candidates {
+        if let Ok(output) = Command::new(bin).args(["funnel", "status", "--json"]).output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(url) = parse_funnel_status_json(&stdout, port) {
+                    return Some(url);
+                }
+            }
+        }
+        if let Ok(output) = Command::new(bin).args(["funnel", "status"]).output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(url) = parse_funnel_status_text(&stdout, port) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hostport_to_funnel_url(hostport: &str, mount_path: &str) -> String {
+    let trimmed = hostport.trim();
+    let base = if let Some(host) = trimmed.strip_suffix(":443") {
+        format!("https://{}", host)
+    } else {
+        format!("https://{}", trimmed)
+    };
+    let path = mount_path.trim();
+    if path.is_empty() || path == "/" {
+        base
+    } else if path.starts_with('/') {
+        format!("{}{}", base, path)
+    } else {
+        format!("{}/{}", base, path)
+    }
+}
+
+fn proxy_matches_port(proxy: &str, port: u16) -> bool {
+    let rest = if let Some(r) = proxy.strip_prefix("http://") {
+        r
+    } else if let Some(r) = proxy.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port_str) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p),
+        None => return false,
+    };
+    let matches_local_host = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"
+    );
+    matches_local_host && port_str.parse::<u16>().ok() == Some(port)
+}
+
+fn parse_funnel_status_json(json: &str, port: u16) -> Option<String> {
+    let root = JsonParser::new(json).parse_value()?;
+    let root_obj = match &root {
+        JsonVal::Obj(entries) => entries,
+        _ => return None,
+    };
+    let allow_obj = match obj_get(root_obj, "AllowFunnel") {
+        Some(JsonVal::Obj(entries)) => entries,
+        _ => return None,
+    };
+    let web_obj = match obj_get(root_obj, "Web") {
+        Some(JsonVal::Obj(entries)) => entries,
+        _ => return None,
+    };
+
+    let mut fallback_match: Option<String> = None;
+    for (hostport, enabled_val) in allow_obj {
+        if !matches!(enabled_val, JsonVal::Bool(true)) {
+            continue;
+        }
+        let site_obj = match obj_get(web_obj, hostport) {
+            Some(JsonVal::Obj(entries)) => entries,
+            _ => continue,
+        };
+        let handlers_obj = match obj_get(site_obj, "Handlers") {
+            Some(JsonVal::Obj(entries)) => entries,
+            _ => continue,
+        };
+        for (mount_path, handler_val) in handlers_obj {
+            let handler_obj = match handler_val {
+                JsonVal::Obj(entries) => entries,
+                _ => continue,
+            };
+            let proxy = match obj_get(handler_obj, "Proxy") {
+                Some(JsonVal::Str(s)) => s,
+                _ => continue,
+            };
+            if proxy_matches_port(proxy, port) {
+                let url = hostport_to_funnel_url(hostport, mount_path);
+                if mount_path == "/" {
+                    return Some(url);
+                }
+                if fallback_match.is_none() {
+                    fallback_match = Some(url);
+                }
+            }
+        }
+    }
+    fallback_match
+}
+
+fn parse_funnel_status_text(text: &str, port: u16) -> Option<String> {
+    let mut current_base: Option<String> = None;
+    let mut fallback_match: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("https://") {
+            if trimmed.contains("(Funnel on)") {
+                let base = trimmed.split_whitespace().next().unwrap_or("");
+                current_base = Some(base.trim_end_matches('/').to_string());
+            } else {
+                current_base = None;
+            }
+            continue;
+        }
+        if let Some(base) = &current_base {
+            if let Some((left, right)) = trimmed.split_once(" proxy ") {
+                let proxy = right.split_whitespace().next().unwrap_or("");
+                if proxy_matches_port(proxy, port) {
+                    let mount = left.trim_start_matches('|').trim_start_matches('-').trim();
+                    let url = if mount.is_empty() || mount == "/" {
+                        base.clone()
+                    } else if mount.starts_with('/') {
+                        format!("{}{}", base, mount)
+                    } else {
+                        format!("{}/{}", base, mount)
+                    };
+                    if mount.is_empty() || mount == "/" {
+                        return Some(url);
+                    }
+                    if fallback_match.is_none() {
+                        fallback_match = Some(url);
+                    }
+                }
+            }
+        }
+    }
+    fallback_match
+}
+
+enum JsonVal {
+    Obj(Vec<(String, JsonVal)>),
+    Str(String),
+    Bool(bool),
+    Other,
+}
+
+fn obj_get<'a>(entries: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn consume(&mut self, lit: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<JsonVal> {
+        self.skip_ws();
+        let &b = self.bytes.get(self.pos)?;
+        match b {
+            b'{' => self.parse_object().map(JsonVal::Obj),
+            b'[' => self.skip_array(),
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b't' => self.consume(b"true").then_some(JsonVal::Bool(true)),
+            b'f' => self.consume(b"false").then_some(JsonVal::Bool(false)),
+            b'n' => self.consume(b"null").then_some(JsonVal::Other),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<Vec<(String, JsonVal)>> {
+        self.pos += 1; // skip '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(entries);
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return None;
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Some(entries);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn skip_array(&mut self) -> Option<JsonVal> {
+        self.pos += 1; // skip '['
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(JsonVal::Other);
+        }
+        loop {
+            let _ = self.parse_value()?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Some(JsonVal::Other);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<JsonVal> {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(JsonVal::Other)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.pos += 1; // skip opening '"'
+        let mut out = Vec::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+                b'\\' => {
+                    let &esc = self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' => out.push(esc),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let hex = self.bytes.get(self.pos..self.pos + 4)?;
+                            let hex_str = std::str::from_utf8(hex).ok()?;
+                            let code = u32::from_str_radix(hex_str, 16).ok()?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => out.push(b),
+            }
+        }
+        None
     }
 }
 
@@ -473,27 +804,49 @@ fn handle_api_info(stream: &mut TcpStream, cfg: &ServerConfig) -> io::Result<()>
         .map(|n| format!("http://{}:{}", n.ip, cfg.port))
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port));
 
+    let tailscale_json = match &cfg.tailscale_funnel_url {
+        Some(url) => format!("\"{}\"", json_escape(url)),
+        None => "null".to_string(),
+    };
+
     let body = format!(
-        r#"{{"port":{},"folder":"{}","path":"{}","primary_url":"{}","interfaces":{}}}"#,
+        r#"{{"port":{},"folder":"{}","path":"{}","primary_url":"{}","tailscale_url":{},"interfaces":{}}}"#,
         cfg.port,
         json_escape(&folder_name),
         json_escape(&cfg.upload_dir.display().to_string()),
         json_escape(&primary_url),
+        tailscale_json,
         nets_json
     );
     send_json(stream, "200 OK", &body)
 }
 
 fn handle_qr(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig) -> io::Result<()> {
-    let idx = parse_query_param(&req.query, "i")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let url = cfg
-        .net_infos
-        .get(idx)
-        .or_else(|| cfg.net_infos.first())
-        .map(|n| format!("http://{}:{}", n.ip, cfg.port))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port));
+    let want_tailscale = parse_query_param(&req.query, "tailscale")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let url = if want_tailscale {
+        match &cfg.tailscale_funnel_url {
+            Some(u) => u.clone(),
+            None => {
+                return send_json(
+                    stream,
+                    "404 Not Found",
+                    r#"{"ok":false,"error":"Tailscale Funnel not available"}"#,
+                )
+            }
+        }
+    } else {
+        let idx = parse_query_param(&req.query, "i")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        cfg.net_infos
+            .get(idx)
+            .or_else(|| cfg.net_infos.first())
+            .map(|n| format!("http://{}:{}", n.ip, cfg.port))
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port))
+    };
 
     match QrCode::encode(&url) {
         Some(qr) => {

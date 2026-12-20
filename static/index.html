@@ -16,6 +16,7 @@
     <div class="url-pill">
       <code id="serverUrl">loading...</code>
       <button class="btn-sm btn-pill btn-ghost" id="showQrBtn" type="button">QR</button>
+      <button class="btn-sm btn-pill btn-ghost hidden" id="showTailscaleQrBtn" type="button">Tailscale QR</button>
       <button class="btn-sm btn-pill btn-primary" id="copyUrlBtn" type="button">Copy</button>
     </div>
   </header>
@@ -85,7 +86,7 @@
 <div class="modal hidden" id="qrModal" role="dialog" aria-modal="true" style="align-items:center;justify-content:center">
   <div class="qr-card">
     <h3>Scan to Open on Phone</h3>
-    <p>Make sure both devices are on the same Wi-Fi.</p>
+    <p id="qrHint">Make sure both devices are on the same Wi-Fi.</p>
     <div class="qr-ifaces hidden" id="qrIfaces"></div>
     <div class="qr-frame"><img id="qrImg" src="" alt="Server URL QR Code"></div>
     <code class="qr-url" id="qrUrlText"></code>

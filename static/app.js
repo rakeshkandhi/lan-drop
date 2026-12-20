@@ -8,6 +8,7 @@
     modalIndex: -1,
     nextId: 1,
     serverUrl: location.origin,
+    tailscaleUrl: null,
     interfaces: [],
     qrIndex: 0,
   };
@@ -41,8 +42,10 @@
 
   const qrModal = $('qrModal');
   const qrImg = $('qrImg');
+  const qrHint = $('qrHint');
   const qrUrlText = $('qrUrlText');
   const qrIfaces = $('qrIfaces');
+  const showTailscaleQrBtn = $('showTailscaleQrBtn');
 
   let toastTimer = null;
   function toast(msg) {
@@ -317,31 +320,46 @@
       const info = await res.json();
       state.interfaces = Array.isArray(info.interfaces) ? info.interfaces : [];
       state.serverUrl = info.primary_url || location.origin;
+      state.tailscaleUrl = info.tailscale_url || null;
       serverUrlEl.textContent = state.serverUrl;
       folderInfoEl.textContent = `Saving to folder: ${info.folder}`;
+      showTailscaleQrBtn.classList.toggle('hidden', !state.tailscaleUrl);
     } catch {
       serverUrlEl.textContent = location.origin;
     }
   }
 
-  function renderQrModal(idx = 0) {
-    state.qrIndex = idx;
-    const iface = state.interfaces[idx];
-    const url = iface ? iface.url : state.serverUrl;
-    qrUrlText.textContent = url;
-    qrImg.src = `/api/qr?i=${idx}&t=${Date.now()}`;
-    if (state.interfaces.length > 1) {
+  function renderQrModal(target = 0) {
+    const isTailscale = target === 'tailscale' && Boolean(state.tailscaleUrl);
+    state.qrIndex = isTailscale ? 'tailscale' : (typeof target === 'number' ? target : 0);
+    if (isTailscale) {
+      qrUrlText.textContent = state.tailscaleUrl;
+      qrHint.textContent = 'Public Tailscale Funnel URL — works from any device on the internet.';
+      qrImg.src = `/api/qr?tailscale=1&t=${Date.now()}`;
+    } else {
+      const iface = state.interfaces[state.qrIndex];
+      const url = iface ? iface.url : state.serverUrl;
+      qrUrlText.textContent = url;
+      qrHint.textContent = 'Make sure both devices are on the same Wi-Fi.';
+      qrImg.src = `/api/qr?i=${state.qrIndex}&t=${Date.now()}`;
+    }
+    const showTabs = state.interfaces.length > 1 || Boolean(state.tailscaleUrl);
+    if (showTabs) {
+      const tabs = state.interfaces.map((n, i) => `
+        <button type="button" class="btn-sm ${!isTailscale && i === state.qrIndex ? 'btn-primary' : 'btn-ghost'}" data-qri="${i}">${escapeHtml(n.interface)}</button>
+      `);
+      if (state.tailscaleUrl) {
+        tabs.push(`<button type="button" class="btn-sm ${isTailscale ? 'btn-primary' : 'btn-ghost'}" data-qri="tailscale">Tailscale</button>`);
+      }
       qrIfaces.classList.remove('hidden');
-      qrIfaces.innerHTML = state.interfaces.map((n, i) => `
-        <button type="button" class="btn-sm ${i === idx ? 'btn-primary' : 'btn-ghost'}" data-qri="${i}">${escapeHtml(n.interface)}</button>
-      `).join('');
+      qrIfaces.innerHTML = tabs.join('');
     } else {
       qrIfaces.classList.add('hidden');
     }
   }
 
-  function openQrModal() {
-    renderQrModal(0);
+  function openQrModal(target = 0) {
+    renderQrModal(target);
     qrModal.classList.remove('hidden');
   }
 
@@ -475,18 +493,25 @@
     if (e.key === 'ArrowRight') stepModal(1);
   });
 
-  $('showQrBtn').addEventListener('click', openQrModal);
+  $('showQrBtn').addEventListener('click', () => openQrModal(0));
+  showTailscaleQrBtn.addEventListener('click', () => openQrModal('tailscale'));
   $('qrCloseBtn').addEventListener('click', closeQrModal);
   qrModal.addEventListener('click', (e) => {
     if (e.target === qrModal) closeQrModal();
   });
   qrIfaces.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-qri]');
-    if (btn) renderQrModal(Number(btn.dataset.qri));
+    if (!btn) return;
+    const val = btn.dataset.qri;
+    renderQrModal(val === 'tailscale' ? 'tailscale' : Number(val));
   });
   $('qrCopyBtn').addEventListener('click', () => {
-    const iface = state.interfaces[state.qrIndex];
-    copyText(iface ? iface.url : state.serverUrl);
+    if (state.qrIndex === 'tailscale' && state.tailscaleUrl) {
+      copyText(state.tailscaleUrl);
+    } else {
+      const iface = state.interfaces[state.qrIndex];
+      copyText(iface ? iface.url : state.serverUrl);
+    }
   });
 
   $('copyUrlBtn').addEventListener('click', () => copyText(state.serverUrl));
