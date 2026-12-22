@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sign in · LAN Drop</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="wrap login-wrap">
+  <form class="card login-card" method="post" action="/login">
+    <h1>LAN Drop</h1>
+    <p class="subtitle">Enter the PIN shown in the terminal on your Mac.</p>
+    <label for="pin">PIN</label>
+    <input id="pin" name="pin" type="password" inputmode="numeric" autocomplete="one-time-code"
+           pattern="[0-9]*" maxlength="8" required autofocus>
+    <p class="login-error" role="alert"><!--ERROR--></p>
+    <button class="btn-primary" type="submit">Sign in</button>
+  </form>
+</div>
+</body>
+</html>

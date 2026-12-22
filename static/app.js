@@ -54,6 +54,13 @@
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
   }
 
+  // The server answers 401 once the session is gone (e.g. after a restart).
+  function redirectIfSignedOut(status) {
+    if (status !== 401) return false;
+    location.href = '/login';
+    return true;
+  }
+
   function formatBytes(bytes) {
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
     let val = bytes || 0;
@@ -194,6 +201,7 @@
             resolve({ ok: true, name: item.file.name });
           }
         } else {
+          redirectIfSignedOut(xhr.status);
           reject(new Error(`HTTP ${xhr.status}`));
         }
       });
@@ -304,6 +312,7 @@
   async function loadUploaded() {
     try {
       const res = await fetch('/api/files', { cache: 'no-store' });
+      if (redirectIfSignedOut(res.status)) return;
       if (!res.ok) throw new Error('Failed to load files');
       state.uploaded = await res.json();
       renderUploaded();
@@ -315,7 +324,7 @@
   async function loadInfo() {
     try {
       const res = await fetch('/api/info', { cache: 'no-store' });
-      if (!res.ok) return;
+      if (redirectIfSignedOut(res.status) || !res.ok) return;
       const info = await res.json();
       state.serverUrl = info.local_url || location.origin;
       state.tailscaleUrl = info.tailscale_url || null;
@@ -414,6 +423,7 @@
     if (!confirm(`Delete "${f.name}" from your Mac?`)) return;
     try {
       const res = await fetch('/api/files/' + encodeURIComponent(f.name), { method: 'DELETE' });
+      if (redirectIfSignedOut(res.status)) return;
       if (!res.ok) throw new Error('Delete failed');
       toast(`Deleted ${f.name}`);
       await loadUploaded();

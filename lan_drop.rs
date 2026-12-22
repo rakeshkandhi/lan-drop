@@ -1,25 +1,37 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PORT: u16 = 8000;
 const DEFAULT_UPLOAD_DIR: &str = "uploads";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
+const SESSION_COOKIE: &str = "ld_session";
+const MAX_LOGIN_BODY_BYTES: u64 = 1024;
+// Funnel traffic all reaches us from 127.0.0.1, so the limit is global rather than per client.
+const MAX_LOGIN_FAILURES: usize = 5;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
-#[derive(Clone)]
+struct Auth {
+    pin: String,
+    sessions: Mutex<HashSet<String>>,
+    recent_failures: Mutex<Vec<Instant>>,
+}
+
 struct ServerConfig {
     port: u16,
     upload_dir: PathBuf,
     self_exe_name: Option<String>,
     local_ip: Option<String>,
     tailscale_funnel_url: Option<String>,
+    auth: Auth,
 }
 
 struct FileEntry {
@@ -99,11 +111,20 @@ fn main() {
         None
     };
 
+    let pin = match generate_pin() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to generate sign-in PIN: {}", e);
+            std::process::exit(1);
+        }
+    };
+
     print_banner(
         port,
         &upload_dir,
         local_ip.as_deref(),
         tailscale_funnel_url.as_deref(),
+        &pin,
     );
 
     let config = Arc::new(ServerConfig {
@@ -112,6 +133,11 @@ fn main() {
         self_exe_name,
         local_ip,
         tailscale_funnel_url,
+        auth: Auth {
+            pin,
+            sessions: Mutex::new(HashSet::new()),
+            recent_failures: Mutex::new(Vec::new()),
+        },
     });
 
     if let Some(lan) = lan_listener {
@@ -156,7 +182,13 @@ fn local_url_for(local_ip: Option<&str>, port: u16) -> String {
     }
 }
 
-fn print_banner(port: u16, upload_dir: &Path, local_ip: Option<&str>, tailscale_funnel_url: Option<&str>) {
+fn print_banner(
+    port: u16,
+    upload_dir: &Path,
+    local_ip: Option<&str>,
+    tailscale_funnel_url: Option<&str>,
+    pin: &str,
+) {
     let local_url = local_url_for(local_ip, port);
     println!("=========================================================");
     println!("  LAN Drop (Rust)");
@@ -166,6 +198,7 @@ fn print_banner(port: u16, upload_dir: &Path, local_ip: Option<&str>, tailscale_
     if let Some(ts_url) = tailscale_funnel_url {
         println!("  Tailscale : {} (PUBLIC FUNNEL)", ts_url);
     }
+    println!("  PIN       : {}  (new each run; needed to sign in)", pin);
     println!("=========================================================");
     if let Some(qr) = QrCode::encode(&local_url) {
         println!("Scan on your phone (local Wi-Fi) to open {}:\n", local_url);
@@ -179,7 +212,7 @@ fn print_banner(port: u16, upload_dir: &Path, local_ip: Option<&str>, tailscale_
             println!();
         }
     }
-    println!("Open the URL above (or scan the QR code) on your phone.");
+    println!("Open the URL above (or scan the QR code) on your phone, then enter the PIN.");
     println!("Press Ctrl+C to stop.\n");
 }
 
@@ -620,6 +653,31 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServerConfig) -> io::Result<()
         Err(msg) => return send_json(&mut stream, "400 Bad Request", &format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(msg))),
     };
 
+    let signed_in = is_signed_in(&req, cfg);
+
+    // Only the sign-in page and its stylesheet are reachable without a session.
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/login") => return handle_login_page(&mut stream, &req, signed_in),
+        ("POST", "/login") => return handle_login(&mut stream, &req, cfg),
+        ("GET", "/styles.css") => {
+            return send_bytes(&mut stream, "200 OK", "text/css; charset=utf-8", STYLES_CSS.as_bytes(), None)
+        }
+        ("HEAD", "/styles.css") => {
+            return send_head(&mut stream, "200 OK", "text/css; charset=utf-8", STYLES_CSS.len() as u64)
+        }
+        _ => {}
+    }
+
+    if !signed_in {
+        let is_page = matches!(req.method.as_str(), "GET" | "HEAD")
+            && matches!(req.path.as_str(), "/" | "/index.html");
+        return if is_page {
+            send_redirect(&mut stream, "/login", None)
+        } else {
+            send_json(&mut stream, "401 Unauthorized", r#"{"ok":false,"error":"Sign in required"}"#)
+        };
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             send_bytes(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes(), None)
@@ -627,12 +685,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServerConfig) -> io::Result<()
         ("HEAD", "/") | ("HEAD", "/index.html") => {
             send_head(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.len() as u64)
         }
-        ("GET", "/styles.css") => {
-            send_bytes(&mut stream, "200 OK", "text/css; charset=utf-8", STYLES_CSS.as_bytes(), None)
-        }
-        ("HEAD", "/styles.css") => {
-            send_head(&mut stream, "200 OK", "text/css; charset=utf-8", STYLES_CSS.len() as u64)
-        }
+        ("POST", "/logout") => handle_logout(&mut stream, &req, cfg),
         ("GET", "/app.js") => {
             send_bytes(&mut stream, "200 OK", "text/javascript; charset=utf-8", APP_JS.as_bytes(), None)
         }
@@ -642,7 +695,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServerConfig) -> io::Result<()
         ("GET", "/api/info") => handle_api_info(&mut stream, cfg),
         ("GET", "/api/qr") => handle_qr(&mut stream, &req, cfg),
         ("GET", "/api/files") => handle_list_files(&mut stream, cfg),
-        ("POST", "/upload") | ("POST", "/") => handle_upload(&mut stream, &req, cfg),
+        ("POST", "/upload") => handle_upload(&mut stream, &req, cfg),
         ("GET", path) if path.starts_with("/files/") => {
             let raw_name = &path["/files/".len()..];
             let force_download = parse_query_param(&req.query, "download")
@@ -728,6 +781,148 @@ fn get_header<'a>(req: &'a ParsedRequest, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn generate_pin() -> io::Result<String> {
+    // Rejection sampling keeps every 8-digit PIN equally likely.
+    const LIMIT: u32 = u32::MAX - (u32::MAX % 100_000_000);
+    loop {
+        let b = random_bytes(4)?;
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if v < LIMIT {
+            return Ok(format!("{:08}", v % 100_000_000));
+        }
+    }
+}
+
+fn generate_session_token() -> io::Result<String> {
+    Ok(random_bytes(32)?.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn session_token(req: &ParsedRequest) -> Option<&str> {
+    get_header(req, "cookie")?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == SESSION_COOKIE)
+        .map(|(_, v)| v)
+}
+
+fn is_signed_in(req: &ParsedRequest, cfg: &ServerConfig) -> bool {
+    match session_token(req) {
+        Some(token) => cfg
+            .auth
+            .sessions
+            .lock()
+            .map(|s| s.contains(token))
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+fn handle_login_page(stream: &mut TcpStream, req: &ParsedRequest, signed_in: bool) -> io::Result<()> {
+    if signed_in {
+        return send_redirect(stream, "/", None);
+    }
+    let message = match parse_query_param(&req.query, "e").as_deref() {
+        Some("wrong") => "Wrong PIN. Check the terminal on your Mac.",
+        Some("locked") => "Too many wrong attempts. Wait a minute and try again.",
+        Some("bad") => "Could not read the sign-in form. Try again.",
+        _ => "",
+    };
+    let page = LOGIN_HTML.replace("<!--ERROR-->", message);
+    send_bytes(stream, "200 OK", "text/html; charset=utf-8", page.as_bytes(), Some("no-store"))
+}
+
+fn handle_login(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig) -> io::Result<()> {
+    let body = match read_small_body(stream, req, MAX_LOGIN_BODY_BYTES) {
+        Ok(b) => b,
+        Err(_) => return send_redirect(stream, "/login?e=bad", None),
+    };
+
+    {
+        let mut failures = cfg.auth.recent_failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures.retain(|t| t.elapsed() < LOGIN_FAILURE_WINDOW);
+        if failures.len() >= MAX_LOGIN_FAILURES {
+            return send_redirect(stream, "/login?e=locked", None);
+        }
+    }
+
+    let submitted = parse_query_param(&body, "pin").unwrap_or_default();
+    if !constant_time_eq(submitted.trim().as_bytes(), cfg.auth.pin.as_bytes()) {
+        cfg.auth
+            .recent_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Instant::now());
+        eprintln!("[{}] Failed sign-in attempt", now_hms());
+        return send_redirect(stream, "/login?e=wrong", None);
+    }
+
+    let token = match generate_session_token() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[{}] Could not create session: {}", now_hms(), e);
+            return send_json(
+                stream,
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"Could not create session"}"#,
+            );
+        }
+    };
+    cfg.auth
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(token.clone());
+    println!("[{}] Device signed in", now_hms());
+    let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Lax", SESSION_COOKIE, token);
+    send_redirect(stream, "/", Some(&cookie))
+}
+
+fn handle_logout(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig) -> io::Result<()> {
+    if let Some(token) = session_token(req) {
+        cfg.auth
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+    }
+    let cookie = format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", SESSION_COOKIE);
+    send_redirect(stream, "/login", Some(&cookie))
+}
+
+fn read_small_body(stream: &mut TcpStream, req: &ParsedRequest, max: u64) -> Result<String, ()> {
+    let len: u64 = get_header(req, "content-length")
+        .and_then(|v| v.parse().ok())
+        .ok_or(())?;
+    if len > max {
+        return Err(());
+    }
+    let len = len as usize;
+    let mut body = req.body_prefix.clone();
+    body.truncate(len);
+    let mut chunk = [0u8; 1024];
+    while body.len() < len {
+        let want = (len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return Err(()),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    String::from_utf8(body).map_err(|_| ())
 }
 
 fn handle_api_info(stream: &mut TcpStream, cfg: &ServerConfig) -> io::Result<()> {
@@ -889,6 +1084,17 @@ fn handle_upload(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig
         }
     };
 
+    let raw_name = match parse_query_param(&req.query, "name").filter(|n| !n.trim().is_empty()) {
+        Some(n) => n,
+        None => {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"Missing file name"}"#,
+            )
+        }
+    };
+
     if let Some(expect) = get_header(req, "expect") {
         if expect.eq_ignore_ascii_case("100-continue") {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -896,7 +1102,6 @@ fn handle_upload(stream: &mut TcpStream, req: &ParsedRequest, cfg: &ServerConfig
         }
     }
 
-    let raw_name = parse_query_param(&req.query, "name").unwrap_or_else(|| "upload.bin".to_string());
     let sanitized = sanitize_filename(&raw_name);
     let safe_base = if should_hide_file(&sanitized, cfg) {
         format!("uploaded_{}", sanitized.trim_start_matches('.'))
@@ -1090,6 +1295,18 @@ fn send_bytes(
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
+    stream.flush()
+}
+
+fn send_redirect(stream: &mut TcpStream, location: &str, set_cookie: Option<&str>) -> io::Result<()> {
+    let cookie_line = set_cookie
+        .map(|c| format!("Set-Cookie: {}\r\n", c))
+        .unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 303 See Other\r\nLocation: {}\r\n{}Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        location, cookie_line
+    );
+    stream.write_all(header.as_bytes())?;
     stream.flush()
 }
 
@@ -1765,3 +1982,4 @@ fn qr_penalty(m: &[bool], size: usize) -> u32 {
 const INDEX_HTML: &str = include_str!("static/index.html");
 const STYLES_CSS: &str = include_str!("static/styles.css");
 const APP_JS: &str = include_str!("static/app.js");
+const LOGIN_HTML: &str = include_str!("static/login.html");

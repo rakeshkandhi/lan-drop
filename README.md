@@ -4,6 +4,7 @@ A lightweight, zero-dependency Rust server for transferring files from your phon
 
 ## Features
 
+- PIN sign-in: a random 8-digit PIN is printed in the terminal at each start; every page, upload, file view and API call needs a signed-in session (5 wrong PINs per minute locks sign-in for a minute)
 - Zero external Rust crates — compiles directly with `rustc`
 - Drag-and-drop and multi-file upload with live progress bars
 - Built-in QR code (terminal ANSI + SVG via `/api/qr`)
@@ -37,7 +38,7 @@ Defaults:
 - `port`: `8000`
 - `upload_dir`: `./uploads` (created automatically)
 
-Open the printed URL (or scan the QR code) from a device on the same Wi-Fi network.
+Open the printed URL (or scan the QR code) from a device on the same Wi-Fi network, then enter the PIN shown in the terminal. The PIN and all sessions change when the server restarts.
 
 ## Optional: Public URL via Tailscale Funnel
 
@@ -58,6 +59,7 @@ lan-drop/
 ├── lan_drop.rs        # HTTP server, upload/file APIs, and QR generator
 └── static/
     ├── index.html     # Web UI markup
+    ├── login.html     # PIN sign-in page
     ├── styles.css     # Stylesheet
     └── app.js         # Client-side upload/preview logic
 ```
